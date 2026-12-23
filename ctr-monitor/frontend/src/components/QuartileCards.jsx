@@ -53,7 +53,7 @@ export default function QuartileCards({ quartiles, selected, onSelect, collapsib
             {q.tested ? (
               <>
                 <Hyp h={q.hyp} />
-                <div className="mono qcard-num">β₁ {signed(q.glm.b, 3)} · p {pval(q.glm.p)} {stars(q.glm.p)}</div>
+                <div className="mono qcard-num">β₁ {signed(q.glm.b, 3)} · p {pval(q.glm.p)} {q.glm.sig || stars(q.glm.p)}</div>
                 <div className="qcard-sub">median {compact(q.median_impr)} impr/h · {int(q.n_obs)} hours</div>
                 <div className="qcard-sub">naive OLS: <Hyp h={q.ols_hyp} sm /></div>
               </>

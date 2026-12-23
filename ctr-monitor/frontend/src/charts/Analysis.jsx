@@ -369,7 +369,7 @@ export function ForestChart({ groups, hypOf }) {
                   ? <rect x={sx(r.b) - 4.5} y={y - 4.5} width={9} height={9} rx={1.5} style={{ fill: col, stroke: "var(--surface)", strokeWidth: 1.5 }} />
                   : <circle cx={sx(r.b)} cy={y} r={4.5} style={{ fill: r.est === "OLS" ? "var(--surface)" : col, stroke: col, strokeWidth: 2 }} />)}
                 <text x={width - 4} y={y + 4} textAnchor="end" style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, fill: "var(--ink-2)" }}>
-                  {signed(r.b, 3)} {stars(r.p)}
+                  {signed(r.b, 3)} {r.sig || stars(r.p)}
                 </text>
               </g>
             );
@@ -381,7 +381,7 @@ export function ForestChart({ groups, hypOf }) {
           <div className="t">{rows[hov].full || rows[hov].label}</div>
           <TipRow label={`${rows[hov].est} β₁`} value={signed(rows[hov].b)} />
           <TipRow label="95% CI" value={`${signed(rows[hov].lo)} … ${signed(rows[hov].hi)}`} />
-          <TipRow label="p" value={`${pval(rows[hov].p)} ${stars(rows[hov].p)}`} />
+          <TipRow label="p" value={`${pval(rows[hov].p)} ${rows[hov].sig || stars(rows[hov].p)}`} />
           <TipRow label="supports" value={hypOf?.(rows[hov]) || "—"} />
         </div>
       )}

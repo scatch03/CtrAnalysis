@@ -28,6 +28,9 @@ function problems(role, info) {
     out.push(`expected ${want} columns, found ${info.cols}${info.cols === SPEC[other].cols ? ` — this looks like the ${other} file` : ""}`);
   } else if (role === "events" && !/^\d{4}-\d{2}-\d{2}$/.test(info.lines[0].split(",")[0].trim())) {
     out.push("first row doesn't start with a YYYY-MM-DD date — the script expects no header row");
+  } else if (role === "mapping" && info.lines.length > 1 && !/^-?\d+$/.test(info.lines[0].split(",")[0].trim())
+             && info.lines.slice(1).every((l) => /^-?\d+$/.test(l.split(",")[0].trim()))) {
+    out.push("first row looks like a header — the script expects no header row");
   }
   return out;
 }

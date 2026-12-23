@@ -21,7 +21,7 @@ REQUIRED_API = (
 
 def script_info():
     p = config.SCRIPT_PATH
-    if not p.exists():
+    if not p.is_file():     # also a directory: Docker creates one when the bind-mounted script is missing
         return {"path": str(p), "present": False}
     src = p.read_bytes()
     text = src.decode("utf-8", errors="replace")

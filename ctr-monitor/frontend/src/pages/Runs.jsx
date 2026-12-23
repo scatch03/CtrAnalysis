@@ -84,31 +84,51 @@ function RunDetail({ id }) {
   const runRes = useAsync(() => (run?.status === "ok" ? api.result(run.id) : null), [run?.id, run?.status]);
 
   const off = useRef(0);
-  const inflight = useRef(false);
-  const load = () => api.run(id).then(setRun, setErr);
+  const inflight = useRef(null);   // id of the run whose log request is under way
+  const again = useRef(false);     // another pull was asked for (or the log goes on) while one was under way
+  const idRef = useRef(id);
+  idRef.current = id;
+  // every response is checked against the run now on screen: a late answer for the previous run is dropped
+  const load = () => {
+    const want = id;
+    return api.run(want).then((r) => { if (idRef.current === want) { setRun(r); setErr(null); } },
+      (e) => { if (idRef.current === want) setErr(e); });
+  };
+  const pullRef = useRef(null);
   const pull = () => {
-    if (inflight.current) return;
-    inflight.current = true;
-    const at = off.current;
-    api.log(id, at).then((r) => {
-      if (off.current !== at) return;          // run switched meanwhile
+    if (inflight.current === id) { again.current = true; return; }
+    inflight.current = id;
+    again.current = false;
+    const want = id, at = off.current;
+    api.log(want, at).then((r) => {
+      if (idRef.current !== want) return;
       off.current = r.offset;
       if (r.text) setLog((l) => ({ text: (l.text + r.text).slice(-400_000), offset: r.offset }));
-    }, () => {}).finally(() => { inflight.current = false; });
+      if (r.more) again.current = true;        // long log: keep going until its end
+    }, () => {}).finally(() => {
+      if (inflight.current !== want) return;   // a newer run's pull owns the slot
+      inflight.current = null;
+      if (again.current && idRef.current === want) pullRef.current();
+    });
   };
-  useEffect(() => { setRun(null); setLog({ text: "", offset: 0 }); off.current = 0; load(); }, [id]); // eslint-disable-line
+  pullRef.current = pull;
+  useEffect(() => { setRun(null); setErr(null); setLog({ text: "", offset: 0 }); off.current = 0; load(); }, [id]); // eslint-disable-line
   useEffect(() => { if (run) pull(); }, [run?.id, run?.status]); // eslint-disable-line
   useInterval(() => { load(); pull(); }, 1500, !!activeNow);
   useEffect(() => { if (stick.current && box.current) box.current.scrollTop = box.current.scrollHeight; }, [log.text]);
   useEffect(() => { refresh(); }, [run?.status]); // eslint-disable-line
 
-  if (err) return <div className="alert err">{err.message} — <a href={href("runs")}>back to runs</a></div>;
-  if (!run) return <Empty title="Loading…" />;
+  if (!run) {
+    return err
+      ? <div className="alert err">{err.message} — <button type="button" className="btn sm" onClick={load}>Retry</button> <a href={href("runs")}>back to runs</a></div>
+      : <Empty title="Loading…" />;
+  }
   const pr = run.progress;
   const known = (runs || []).some((r) => r.id === id);
   return (
     <>
       <div className="filters"><a className="btn sm" href={href("runs")}>← All runs</a></div>
+      {err && <div className="alert err">Could not refresh this run ({err.message}) — showing the last known state{activeNow ? ", retrying…" : "."}</div>}
       {run.status === "ok" && <PlainSummary runId={run.id} runLabel={run.label} collapsible onFull={() => { select(run.id); go("summary"); }} />}
       {runRes.data?.checks && <div className="tally-row"><EvidenceTally checks={runRes.data.checks} showPrimary runLabel={run.label} collapsible /></div>}
       {runRes.data?.size_quartiles?.length > 0 && (

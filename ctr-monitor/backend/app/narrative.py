@@ -16,10 +16,13 @@ def _num(*xs):
     return all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in xs)
 
 
-def _sig(b, p):
+def _sig(b, p, sig=None):
+    """`sig` is the script's star column of a robustness table, derived from the exact p (the table's p is rounded)."""
     if not _num(b, p):
         return None
-    return "null" if p >= ALPHA else ("neg" if b < 0 else "pos")
+    sig = sig.strip() if isinstance(sig, str) else ""
+    null = sig == "n.s." if sig.startswith("*") or sig == "n.s." else p >= ALPHA
+    return "null" if null else ("neg" if b < 0 else "pos")
 
 
 def _big(n):
@@ -70,7 +73,15 @@ def narrate(res):
     headline, hyp = "Result not computable", None
     if kind and base is not None:
         r = abs(_ctr_change(w["b"], base))
-        if kind == "null":
+        lo_hi = sorted(_ctr_change(w[k], base) for k in ("lo", "hi")) if _num(w.get("lo"), w.get("hi")) else None
+        if kind == "null" and (r >= 10 or (lo_hi and max(abs(v) for v in lo_hi) >= 25)):
+            # not significant is not the same as small: say so when the estimate is large or its range is wide
+            t = ("The main finding: when a campaign serves more impressions in an hour, its CTR does not change in a "
+                 f"statistically reliable way — the estimate is about {r:.0f}% {'lower' if w['b'] < 0 else 'higher'} "
+                 "CTR per doubling of hourly volume, but it is too imprecise to tell apart from no change"
+                 + (f" (plausible range {lo_hi[0]:+.0f}% to {lo_hi[1]:+.0f}%)" if lo_hi else ""))
+            headline, hyp = "No statistically reliable effect of volume on a campaign's CTR — the estimate is imprecise", "H4"
+        elif kind == "null":
             t = ("The main finding: when a campaign serves more impressions in an hour, its CTR does not measurably "
                  f"change — doubling hourly volume moves CTR by only about {r:.0f}%, well within the range of chance")
             headline, hyp = "No sign that more volume lowers a campaign's CTR", "H4"
@@ -108,7 +119,7 @@ def narrate(res):
         t = f"A simpler, unweighted model would suggest CTR {'falls' if ok_ == 'neg' else 'rises'} with volume"
         thr = [x for x in res["robustness"].get("threshold", []) if re.fullmatch(r"impr >= \d+", str(x.get("Filter")))]
         last = max(thr, key=lambda x: int(re.search(r"\d+", x["Filter"]).group())) if thr else None
-        if last and _sig(last.get("OLS-logit β₁"), last.get("OLS p")) != ok_:
+        if last and _sig(last.get("OLS-logit β₁"), last.get("OLS p"), last.get("OLS sig")) != ok_:
             t += ", but that signal disappears once hours with very few impressions are left out, so it shouldn't be trusted."
         else:
             t += ", but the more appropriate impression-weighted model doesn't confirm it."
@@ -117,7 +128,7 @@ def narrate(res):
     # 5 — robustness across segments (GLM re-estimates on subsets)
     rows = (res["robustness"].get("size", []) + res["robustness"].get("temporal", [])
             + res["robustness"].get("threshold", []))
-    cls = [k for k in (_sig(x.get("GLM β₁"), x.get("GLM p")) for x in rows) if k]
+    cls = [k for k in (_sig(x.get("GLM β₁"), x.get("GLM p"), x.get("GLM sig")) for x in rows) if k]
     if cls and kind:
         n, neg, pos = len(cls), cls.count("neg"), cls.count("pos")
         if kind == "null" and not neg and not pos:

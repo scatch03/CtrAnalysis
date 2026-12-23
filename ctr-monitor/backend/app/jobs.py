@@ -51,6 +51,23 @@ class Dispatcher:
                     pass
             return True
 
+    def stop(self, run_id, timeout=10):
+        """Cancel a run and wait until its worker is really gone, so its folder can be removed safely."""
+        with self.lock:
+            self.cancel(run_id)
+            p = self.procs.pop(run_id, None)
+        if p is None:
+            return
+        try:
+            p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+        self.wake.set()  # a slot freed up
+
     # ── loop ───────────────────────────────────────────────────────────────
     def _loop(self):
         idle = 0
@@ -101,8 +118,8 @@ class Dispatcher:
 
     def _finalize(self, rid, rc):
         d = store.run_dir(rid)
-        meta = store.read_meta(rid) or {}
-        if meta.get("status") == "cancelled":
+        meta = store.read_meta(rid)
+        if not meta or meta.get("status") == "cancelled":   # deleted or cancelled meanwhile
             return
         result = store.read_json(d / "result.json")
         if rc == 0 and result:

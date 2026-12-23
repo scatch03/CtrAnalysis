@@ -116,6 +116,49 @@ def table_records(df):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# input check
+# ═════════════════════════════════════════════════════════════════════════════
+
+INPUT_SPEC = {"mapping": (2, "banner_id, campaign_id"), "events": (5, "date, hour, banner_id, impressions, clicks")}
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_INT = re.compile(r"-?\d+")
+
+
+def check_inputs(mapping, events):
+    """Fail early, in plain words, on the mistakes the script itself reports badly or not at all: a header row
+    (pandas: 'merge on int64 and str columns'), swapped files or another separator ('no rows left'), and extra
+    columns (silently read as an index). Looks at the first rows only."""
+    for role, path in (("mapping", mapping), ("events", events)):
+        want, cols = INPUT_SPEC[role]
+        other = "events" if role == "mapping" else "mapping"
+        try:
+            head = pd.read_csv(path, header=None, nrows=200, dtype=str, keep_default_na=False)
+        except pd.errors.EmptyDataError:
+            raise RuntimeError(f"The {role} file is empty.") from None
+        except Exception as e:
+            raise RuntimeError(f"The {role} file could not be read as CSV: {e}") from None
+        n = head.shape[1]
+        if n != want:
+            first = ",".join(head.iloc[0].astype(str))
+            hint = (f" It looks like the {other} file — were the two files swapped?" if n == INPUT_SPEC[other][0]
+                    else " It seems to use another separator than a comma." if n == 1 and re.search(r"[;\t|]", first)
+                    else "")
+            raise RuntimeError(f"The {role} file has {n} column(s), expected {want} ({cols}), without a header row.{hint}")
+        row0 = [str(v).strip() for v in head.iloc[0]]
+        rest = head.iloc[1:]
+        if role == "events":
+            if not _DATE.fullmatch(row0[0]):
+                header = not any(_INT.fullmatch(v) for v in row0[1:])
+                raise RuntimeError("The events file starts with a header row — remove it; the script expects data from "
+                                   "the first line." if header else
+                                   f"The events file's first column must be a date as YYYY-MM-DD, found {row0[0]!r}.")
+        elif (not _INT.fullmatch(row0[0]) and len(rest)
+              and rest[0].str.strip().map(lambda v: bool(_INT.fullmatch(v))).all()):
+            raise RuntimeError("The mapping file starts with a header row — remove it; the script expects data from "
+                               "the first line.")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # structured run
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -148,6 +191,7 @@ def run_structured(ca, run_dir, mapping, events, min_impr, dpi):
     ca.save, ca._caption = save, caption
 
     with pg.stage("load"):
+        check_inputs(mapping, events)
         df, df_pre, log = ca.load_and_clean(str(mapping), str(events))
         print(f"  {log['n_final']:,} records | {log['n_campaigns']:,} campaigns | {log['date_range']}")
         if log["n_final"] == 0:

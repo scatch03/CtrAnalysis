@@ -11,6 +11,7 @@ services:
     environment:
       CTR_MAX_CONCURRENT_RUNS: "1"   # parallel analysis runs (each is CPU + RAM heavy)
       CTR_MAX_UPLOAD_MB: "2048"
+      # CTR_ALLOWED_HOSTS: "ctr.example.org"   # extra host names to answer to (behind a proxy); localhost always works
     volumes:
       - ctr-data:/data                                  # runs: inputs, outputs, logs
       - ./ctr_analysis.py:/app/ctr_analysis.py:ro       # drop in a new script version → next run uses it

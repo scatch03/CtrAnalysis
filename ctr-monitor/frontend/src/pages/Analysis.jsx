@@ -178,18 +178,25 @@ function Threshold({ res }) {
 function Forest({ res }) {
   const rb = res.robustness;
   const both = (r, name) => [
-    { label: `${name} · GLM`, est: "GLM", b: r["GLM β₁"], lo: r.glm_ci_lo, hi: r.glm_ci_hi, p: r["GLM p"] },
-    { label: `${name} · OLS`, est: "OLS", b: r["OLS-logit β₁"], lo: r.ols_ci_lo, hi: r.ols_ci_hi, p: r["OLS p"] },
+    { label: `${name} · GLM`, est: "GLM", b: r["GLM β₁"], lo: r.glm_ci_lo, hi: r.glm_ci_hi, p: r["GLM p"], sig: r["GLM sig"] },
+    { label: `${name} · OLS`, est: "OLS", b: r["OLS-logit β₁"], lo: r.ols_ci_lo, hi: r.ols_ci_hi, p: r["OLS p"], sig: r["OLS sig"] },
   ];
   const groups = [
     { title: "Specification (§4.6b)", rows: rb.spec.map((r) => ({
       label: r.Role, full: r.Specification, est: r.Specification.startsWith("WLS") ? "WLS" : r.Specification.includes("GLM") ? "GLM" : "OLS",
-      b: r["β₁"], lo: r.ci_lo, hi: r.ci_hi, p: r.p })) },
+      b: r["β₁"], lo: r.ci_lo, hi: r.ci_hi, p: r.p, sig: r.sig })) },
     { title: "Campaign size quartiles (§4.6a)", caveat: true, rows: rb.size.flatMap((r) => both(r, r.Quartile)) },
     { title: "Temporal halves (§4.6c)", rows: rb.temporal.flatMap((r) => both(r, r.Period)) },
     { title: "Min-impression threshold (§4.6d)", rows: rb.threshold.flatMap((r) => both(r, r.Filter)) },
   ];
-  const hypOf = (r) => (r.b === null || r.p === null ? null : r.p >= 0.05 ? "H4" : r.b > 0 ? "H3" : "H1");
+  // the tables round β and p to four decimals; their star column comes from the exact p, so it decides
+  const hypOf = (r) => {
+    if (r.b === null || r.p === null) return null;
+    const known = r.sig === "n.s." || /^\*/.test(r.sig || "");
+    if (known ? r.sig === "n.s." : r.p >= 0.05) return "H4";
+    const b = r.b === 0 && r.lo !== null && r.hi !== null ? r.lo + r.hi : r.b;
+    return b > 0 ? "H3" : "H1";
+  };
   return (
     <>
       <Panel title="Every β₁ on ln(V) in the robustness battery" sub="point = estimate, line = 95% CI, colour = hypothesis it supports">

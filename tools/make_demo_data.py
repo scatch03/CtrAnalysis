@@ -7,10 +7,12 @@ Writes demo-banner.csv and demo-ads_log_hour.csv in the format ctr_analysis.py e
 a mild within-campaign fatigue effect (CTR ∝ volume^-0.1) and two campaigns whose clicks are never
 tracked. Deterministic (seed 7). Needs numpy + pandas.
 """
-import os, sys
+import argparse, os
 import numpy as np, pandas as pd
+ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+ap.add_argument("out_dir", nargs="?", default="demo-data", help="folder to write the two CSV files to (default: ./demo-data)")
+out = ap.parse_args().out_dir
 rng = np.random.default_rng(7)
-out = sys.argv[1] if len(sys.argv) > 1 else "demo-data"
 os.makedirs(out, exist_ok=True)
 days = pd.date_range("2026-01-05", periods=14, freq="D")
 hours = np.arange(24)

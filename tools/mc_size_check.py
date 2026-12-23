@@ -111,8 +111,14 @@ def main():
     ca.MIN_IMPRESSIONS = a.min_impr
     with contextlib.redirect_stdout(io.StringIO()):
         df, _, _ = ca.load_and_clean(a.mapping, a.events)
-    df2, _ = ca.assign_size_quartiles(df)
-    base = df2[df2["size_q"] == a.quartile].drop(columns="size_q").copy()
+    df2, labels = ca.assign_size_quartiles(df)
+    # the script's labels are "Q1 (smallest)", "Q2", "Q3", "Q4 (largest)": accept the short name too
+    label = next((l for l in labels if a.quartile.strip().lower() in (l.lower(), l.split(" ")[0].lower())), None)
+    if label is None:
+        ap.error(f"unknown quartile {a.quartile!r} — choose from {', '.join(l.split(' ')[0] for l in labels)}")
+    base = df2[df2["size_q"] == label].drop(columns="size_q").copy()
+    if base.empty:
+        ap.error(f"no campaign-hours in {label}")
 
     # null DGP: the restricted fit (β₁ = 0) gives the systematic part; noise = campaign-day + hour-level
     sb0 = ScoreBootstrap(ca, base)
@@ -130,7 +136,7 @@ def main():
                  else f"AR(1) within campaign, rho {a.rho}/h, sd {a.sd_ar}; hour sd {a.sd_hour}")
     else:
         noise = f"campaign-day sd {a.sd_day}, hour sd {a.sd_hour}"
-    print(f"{a.quartile} structure: G={sb0.G} campaigns, {len(base):,} campaign-hours, {day.max() + 1:,} campaign-days; "
+    print(f"{label} structure: G={sb0.G} campaigns, {len(base):,} campaign-hours, {day.max() + 1:,} campaign-days; "
           f"noise: {noise}")
 
     if a.calibrate:

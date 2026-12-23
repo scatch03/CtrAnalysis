@@ -49,7 +49,7 @@ def _run_view(meta):
         store.write_json(d / "meta.json", meta)
     if meta.get("status") == "failed" and meta.get("exit_code", 0) < 0 and not (d / "error.json").exists() \
             and str(meta.get("error", "")).startswith("──"):   # runs that failed before describe_exit existed
-        meta = store.update_meta(meta["id"], error=describe_exit(d, meta["exit_code"]))
+        meta = store.update_meta(meta["id"], error=describe_exit(d, meta["exit_code"])) or meta
     view = dict(meta)
     view.pop("pid", None)
     view.pop("totals", None)
@@ -186,7 +186,7 @@ def cancel_run(run_id):
 @bp.delete("/runs/<run_id>")
 def delete_run(run_id):
     _dir_or_404(run_id)
-    dispatcher.cancel(run_id)
+    dispatcher.stop(run_id)
     store.delete_run(run_id)
     return "", 204
 
@@ -209,21 +209,37 @@ def narrative(run_id):
     return jsonify(n)
 
 
+def _whole_chars(data):
+    """Drop a multi-byte UTF-8 character cut off at the end of a chunk — the next chunk starts with it."""
+    for i in range(1, min(4, len(data)) + 1):
+        b = data[-i]
+        if b & 0xC0 == 0x80:        # continuation byte — the lead byte is further back
+            continue
+        need = 1 if b < 0x80 else 2 if b >> 5 == 0b110 else 3 if b >> 4 == 0b1110 else 4 if b >> 3 == 0b11110 else 1
+        return data if i >= need else data[:-i]
+    return data
+
+
 @bp.get("/runs/<run_id>/log")
 def run_log(run_id):
+    """With ?offset=N: up to 512 kB from byte N; `more` says the log goes on, so the client asks again."""
     d = _dir_or_404(run_id)
     offset = request.args.get("offset", type=int)
     p = d / "run.log"
     if offset is not None:
+        offset = max(0, offset)
         try:
             with open(p, "rb") as f:
+                size = f.seek(0, os.SEEK_END)
                 f.seek(offset)
                 data = f.read(512_000)
-            return {"text": data.decode("utf-8", errors="replace"), "offset": offset + len(data)}
         except FileNotFoundError:
-            return {"text": "", "offset": 0}
+            return {"text": "", "offset": 0, "more": False}
+        data = _whole_chars(data) or data      # nothing but a cut-off character: pass it on rather than stall
+        end = offset + len(data)
+        return {"text": data.decode("utf-8", errors="replace"), "offset": end, "more": end < size}
     text, size = store.tail(p)
-    return {"text": text, "offset": size}
+    return {"text": text, "offset": size, "more": False}
 
 
 @bp.get("/runs/<run_id>/files/<path:name>")

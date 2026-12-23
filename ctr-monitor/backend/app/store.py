@@ -70,8 +70,11 @@ def read_meta(run_id):
 
 
 def update_meta(run_id, **fields):
+    """Merge fields into meta.json. A run without one (deleted meanwhile) stays without: returns None."""
     p = run_dir(run_id) / "meta.json"
-    meta = read_json(p, {})
+    meta = read_json(p)
+    if not meta:
+        return None
     meta.update(fields)
     write_json(p, meta)
     return meta
@@ -84,14 +87,17 @@ def list_runs():
     for d in config.RUNS_DIR.iterdir():
         if d.is_dir() and RUN_ID_RE.match(d.name):
             m = read_json(d / "meta.json")
-            if m:
+            if m and m.get("id") == d.name:
                 out.append(m)
     out.sort(key=lambda m: m.get("created", ""), reverse=True)
     return out
 
 
 def delete_run(run_id):
-    shutil.rmtree(run_dir(run_id), ignore_errors=True)
+    d = run_dir(run_id)
+    shutil.rmtree(d, ignore_errors=True)
+    if d.exists():          # something was written while the tree was being removed — once more, and report failure
+        shutil.rmtree(d)
 
 
 def tail(path, max_bytes=64_000):

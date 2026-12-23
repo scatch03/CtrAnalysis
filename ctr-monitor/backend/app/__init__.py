@@ -1,6 +1,7 @@
 import logging
+from urllib.parse import urlsplit
 
-from flask import Flask, send_from_directory
+from flask import Flask, request, send_from_directory
 
 from . import config
 
@@ -10,6 +11,23 @@ def create_app(start_dispatcher=True):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_MB * 1024 * 1024
     app.json.ensure_ascii = False
+
+    @app.before_request
+    def guard():
+        """The app has no login, so it must not answer other sites: unknown Host headers (DNS rebinding) are
+        refused, and so are state-changing requests that a browser sends from another origin (CSRF)."""
+        if not config.host_allowed(config.hostname_of(request.host)):
+            return {"error": f"host {request.host!r} is not allowed — open the app as http://localhost:<port>, "
+                             "or list this host name in CTR_ALLOWED_HOSTS"}, 403
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("Origin")
+            if origin is not None:
+                netloc = urlsplit(origin).netloc.lower()
+                if netloc != request.host.lower() and not config.host_allowed(config.hostname_of(netloc)):
+                    return {"error": "cross-site request refused"}, 403
+            elif request.headers.get("Sec-Fetch-Site", "same-origin") == "cross-site":
+                return {"error": "cross-site request refused"}, 403
+        return None
 
     from .api import bp
     app.register_blueprint(bp)

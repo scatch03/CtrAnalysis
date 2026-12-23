@@ -46,12 +46,20 @@ def stars(p):
     return "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "n.s."
 
 
-def hyp_of(b, p):
-    """Same rule as the script's conclusion(): n.s. → H4, negative → H1, positive → H3."""
+def hyp_of(b, p, sig=None, lo=None, hi=None):
+    """Same rule as the script's conclusion(): n.s. → H4, negative → H1, positive → H3.
+
+    The script's robustness tables round β and p to four decimals but derive their star column (`sig`) from
+    the exact p. When `sig` is given it decides significance (p = 0.04996 prints as 0.05 and is still '*'),
+    and a β that rounds to zero takes its sign from the confidence interval."""
     if b is None or p is None:
         return None
-    if p >= ALPHA:
+    sig = sig.strip() if isinstance(sig, str) else ""
+    significant = sig.startswith("*") if sig.startswith("*") or sig == "n.s." else p < ALPHA
+    if not significant:
         return "H4"
+    if b == 0 and lo is not None and hi is not None:
+        b = lo + hi
     return "H3" if b > 0 else "H1"
 
 
@@ -93,7 +101,7 @@ class _Builder:
         out = f"{label + ' · ' if label else ''}{fmt_beta(b, lo, hi, p)}"
         if extra:
             out += f" · {extra}"
-        self.add(group, service, out, hyp=hyp_of(b, p), weight=weight, note=note, stage=stage, view=view,
+        self.add(group, service, out, hyp=hyp_of(b, p, est.get("sig"), lo, hi), weight=weight, note=note, stage=stage, view=view,
                  primary=primary, perfdata=perf(beta=b, ci_lo=lo, ci_hi=hi, p=p))
 
 
@@ -186,7 +194,7 @@ def build_checks(res, stage_times=None, figure_errors=None):
                  if r.get("Zero-click share (all)") is not None and r.get("OLS-logit β₁") is not None else None)
     for r in rb["spec"]:
         c.effect("robust-spec", _spec_name(r["Specification"]), {"b": r.get("β₁"), "lo": r.get("ci_lo"),
-                 "hi": r.get("ci_hi"), "p": r.get("p")}, stage="robustness", view="analysis/forest",
+                 "hi": r.get("ci_hi"), "p": r.get("p"), "sig": r.get("sig")}, stage="robustness", view="analysis/forest",
                  weight=_spec_weight(r.get("Role")), label=r.get("Role"), extra=r.get("Specification"))
 
     # ── dataset ─────────────────────────────────────────────────────────────
@@ -241,7 +249,8 @@ def build_checks(res, stage_times=None, figure_errors=None):
 
 
 def _glm(r):
-    return {"b": r.get("GLM β₁"), "lo": r.get("glm_ci_lo"), "hi": r.get("glm_ci_hi"), "p": r.get("GLM p")}
+    return {"b": r.get("GLM β₁"), "lo": r.get("glm_ci_lo"), "hi": r.get("glm_ci_hi"), "p": r.get("GLM p"),
+            "sig": r.get("GLM sig")}
 
 
 def _spec_weight(role):
@@ -299,13 +308,14 @@ def size_quartiles(res):
     for lab in SIZE_LABELS:
         r = est.get(lab)
         glm = {"b": fnum(r.get("GLM β₁")), "lo": fnum(r.get("glm_ci_lo")), "hi": fnum(r.get("glm_ci_hi")),
-               "p": fnum(r.get("GLM p"))} if r else None
-        ols = {"b": fnum(r.get("OLS-logit β₁")), "p": fnum(r.get("OLS p"))} if r else None
+               "p": fnum(r.get("GLM p")), "sig": r.get("GLM sig")} if r else None
+        ols = {"b": fnum(r.get("OLS-logit β₁")), "lo": fnum(r.get("ols_ci_lo")), "hi": fnum(r.get("ols_ci_hi")),
+               "p": fnum(r.get("OLS p")), "sig": r.get("OLS sig")} if r else None
         out.append({
             "label": lab, "short": lab.split(" ")[0], "n_campaigns": int((q == lab).sum()),
             "tested": r is not None,  # the script skips quartiles with < 30 campaign-hours
-            "hyp": hyp_of(glm["b"], glm["p"]) if glm else None, "glm": glm,
-            "ols_hyp": hyp_of(ols["b"], ols["p"]) if ols else None, "ols": ols,
+            "hyp": hyp_of(glm["b"], glm["p"], glm["sig"], glm["lo"], glm["hi"]) if glm else None, "glm": glm,
+            "ols_hyp": hyp_of(ols["b"], ols["p"], ols["sig"], ols["lo"], ols["hi"]) if ols else None, "ols": ols,
             "n_obs": r.get("N obs") if r else None, "median_impr": fnum(r.get("Median impr/hr")) if r else None,
             "zero_click_share": fnum(r.get("Zero-click share")) if r else None,
         })

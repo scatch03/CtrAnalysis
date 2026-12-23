@@ -168,6 +168,7 @@ Environment variables (set in `ctr-monitor/docker-compose.yml`):
 |---|---|---|
 | `CTR_MAX_CONCURRENT_RUNS` | `1` | Runs executed in parallel. Each is CPU- and memory-heavy. |
 | `CTR_MAX_UPLOAD_MB` | `2048` | Request size limit for uploads. |
+| `CTR_ALLOWED_HOSTS` | *(empty)* | Extra host names the app answers to, comma-separated. `localhost`, `127.0.0.1` and `::1` always work; `.example.org` also matches subdomains. |
 | `CTR_WEB_DPI` | `110` | DPI of the PNG previews. PDFs use the run's `--dpi`. |
 | `CTR_SCATTER_SAMPLE` | `4000` | Raw points sent to the browser for the marginal-effect scatter. |
 | `CTR_DATA_DIR` | `/data` | Run storage (a named Docker volume). |
@@ -198,6 +199,11 @@ records the version it ran with.
 Uploads and results live in the `ctr-data` Docker volume, under `/data/runs/<id>/`. The app has **no
 authentication**, so Compose publishes it on `127.0.0.1` only. Put it behind an authenticating reverse proxy
 before exposing it to a network. Run `docker compose down -v` to remove the container *and* all stored runs.
+
+Because there is no login, the app also refuses to talk to other websites: requests whose `Host` header is not
+`localhost`, `127.0.0.1`, `::1` or a name listed in `CTR_ALLOWED_HOSTS` get a 403 (this blocks DNS-rebinding
+pages from reading runs), and uploads, cancels and deletes sent from another origin are rejected. If you reach
+the app under another name, for example through a reverse proxy, add that name to `CTR_ALLOWED_HOSTS`.
 
 ## HTTP API
 
@@ -289,4 +295,6 @@ Deeper technical notes are in [`ctr-monitor/README.md`](ctr-monitor/README.md).
 | *"This script lacks … runs use its own main()"* | The script in use doesn't expose the functions the wrapper needs. Runs still work in legacy mode (summary, files, log). |
 | Upload form warns *"expected 5 columns, found 2"* | The two files are swapped. Use **Swap them** in the form. |
 | Page shows *Backend unreachable* | Check `docker compose ps` and `docker compose logs ctr-monitor`. |
+| *"host … is not allowed"* (403) | The app was opened under a name other than `localhost` / `127.0.0.1`. Use `http://localhost:8080`, or add the name to `CTR_ALLOWED_HOSTS`. |
+| Run fails with *"… starts with a header row"* or *"… has N column(s), expected …"* | The input file isn't in the expected shape: no header row, comma-separated, 2 columns for the mapping and 5 for the events. |
 | Port 8080 already in use | Change the host port in `docker-compose.yml`, e.g. `"127.0.0.1:8090:8080"`. |

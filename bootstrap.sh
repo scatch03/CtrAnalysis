@@ -179,6 +179,7 @@ bar; a run's own detail page shows that run's tally instead.
 |---|---|---|
 | `CTR_MAX_CONCURRENT_RUNS` | `1` | runs executed in parallel |
 | `CTR_MAX_UPLOAD_MB` | `2048` | request size limit |
+| `CTR_ALLOWED_HOSTS` | *(empty)* | extra host names the app answers to, comma-separated (`localhost`, `127.0.0.1`, `::1` always work) |
 | `CTR_WEB_DPI` | `110` | DPI of the PNG previews (PDFs use the run's `--dpi`) |
 | `CTR_SCATTER_SAMPLE` | `4000` | raw points sent to the browser for the marginal-effect scatter |
 
@@ -203,6 +204,11 @@ the run page shows each stage's peak memory.
 The app has no authentication. Compose publishes it on **127.0.0.1 only** because uploads are client traffic data.
 To share it with a team, put it behind an authenticating reverse proxy before changing the port binding.
 
+With no login, the app must not answer other websites either. It refuses requests whose `Host` header is not
+`localhost`, `127.0.0.1`, `::1` or listed in `CTR_ALLOWED_HOSTS` (so a DNS-rebinding page cannot read runs), and
+it rejects uploads, cancels and deletes that a browser sends from another origin. Behind a proxy, add the public
+host name to `CTR_ALLOWED_HOSTS`.
+
 ## Development
 
 ```bash
@@ -220,8 +226,9 @@ statsmodels 0.14.6, matplotlib 3.10.5).
 __CTRMON_EOF__
 w 'backend/app/__init__.py' <<'__CTRMON_EOF__'
 import logging
+from urllib.parse import urlsplit
 
-from flask import Flask, send_from_directory
+from flask import Flask, request, send_from_directory
 
 from . import config
 
@@ -231,6 +238,23 @@ def create_app(start_dispatcher=True):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = config.MAX_UPLOAD_MB * 1024 * 1024
     app.json.ensure_ascii = False
+
+    @app.before_request
+    def guard():
+        """The app has no login, so it must not answer other sites: unknown Host headers (DNS rebinding) are
+        refused, and so are state-changing requests that a browser sends from another origin (CSRF)."""
+        if not config.host_allowed(config.hostname_of(request.host)):
+            return {"error": f"host {request.host!r} is not allowed — open the app as http://localhost:<port>, "
+                             "or list this host name in CTR_ALLOWED_HOSTS"}, 403
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("Origin")
+            if origin is not None:
+                netloc = urlsplit(origin).netloc.lower()
+                if netloc != request.host.lower() and not config.host_allowed(config.hostname_of(netloc)):
+                    return {"error": "cross-site request refused"}, 403
+            elif request.headers.get("Sec-Fetch-Site", "same-origin") == "cross-site":
+                return {"error": "cross-site request refused"}, 403
+        return None
 
     from .api import bp
     app.register_blueprint(bp)
@@ -304,7 +328,7 @@ def _run_view(meta):
         store.write_json(d / "meta.json", meta)
     if meta.get("status") == "failed" and meta.get("exit_code", 0) < 0 and not (d / "error.json").exists() \
             and str(meta.get("error", "")).startswith("──"):   # runs that failed before describe_exit existed
-        meta = store.update_meta(meta["id"], error=describe_exit(d, meta["exit_code"]))
+        meta = store.update_meta(meta["id"], error=describe_exit(d, meta["exit_code"])) or meta
     view = dict(meta)
     view.pop("pid", None)
     view.pop("totals", None)
@@ -441,7 +465,7 @@ def cancel_run(run_id):
 @bp.delete("/runs/<run_id>")
 def delete_run(run_id):
     _dir_or_404(run_id)
-    dispatcher.cancel(run_id)
+    dispatcher.stop(run_id)
     store.delete_run(run_id)
     return "", 204
 
@@ -464,21 +488,37 @@ def narrative(run_id):
     return jsonify(n)
 
 
+def _whole_chars(data):
+    """Drop a multi-byte UTF-8 character cut off at the end of a chunk — the next chunk starts with it."""
+    for i in range(1, min(4, len(data)) + 1):
+        b = data[-i]
+        if b & 0xC0 == 0x80:        # continuation byte — the lead byte is further back
+            continue
+        need = 1 if b < 0x80 else 2 if b >> 5 == 0b110 else 3 if b >> 4 == 0b1110 else 4 if b >> 3 == 0b11110 else 1
+        return data if i >= need else data[:-i]
+    return data
+
+
 @bp.get("/runs/<run_id>/log")
 def run_log(run_id):
+    """With ?offset=N: up to 512 kB from byte N; `more` says the log goes on, so the client asks again."""
     d = _dir_or_404(run_id)
     offset = request.args.get("offset", type=int)
     p = d / "run.log"
     if offset is not None:
+        offset = max(0, offset)
         try:
             with open(p, "rb") as f:
+                size = f.seek(0, os.SEEK_END)
                 f.seek(offset)
                 data = f.read(512_000)
-            return {"text": data.decode("utf-8", errors="replace"), "offset": offset + len(data)}
         except FileNotFoundError:
-            return {"text": "", "offset": 0}
+            return {"text": "", "offset": 0, "more": False}
+        data = _whole_chars(data) or data      # nothing but a cut-off character: pass it on rather than stall
+        end = offset + len(data)
+        return {"text": data.decode("utf-8", errors="replace"), "offset": end, "more": end < size}
     text, size = store.tail(p)
-    return {"text": text, "offset": size}
+    return {"text": text, "offset": size, "more": False}
 
 
 @bp.get("/runs/<run_id>/files/<path:name>")
@@ -578,12 +618,20 @@ def stars(p):
     return "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "n.s."
 
 
-def hyp_of(b, p):
-    """Same rule as the script's conclusion(): n.s. → H4, negative → H1, positive → H3."""
+def hyp_of(b, p, sig=None, lo=None, hi=None):
+    """Same rule as the script's conclusion(): n.s. → H4, negative → H1, positive → H3.
+
+    The script's robustness tables round β and p to four decimals but derive their star column (`sig`) from
+    the exact p. When `sig` is given it decides significance (p = 0.04996 prints as 0.05 and is still '*'),
+    and a β that rounds to zero takes its sign from the confidence interval."""
     if b is None or p is None:
         return None
-    if p >= ALPHA:
+    sig = sig.strip() if isinstance(sig, str) else ""
+    significant = sig.startswith("*") if sig.startswith("*") or sig == "n.s." else p < ALPHA
+    if not significant:
         return "H4"
+    if b == 0 and lo is not None and hi is not None:
+        b = lo + hi
     return "H3" if b > 0 else "H1"
 
 
@@ -625,7 +673,7 @@ class _Builder:
         out = f"{label + ' · ' if label else ''}{fmt_beta(b, lo, hi, p)}"
         if extra:
             out += f" · {extra}"
-        self.add(group, service, out, hyp=hyp_of(b, p), weight=weight, note=note, stage=stage, view=view,
+        self.add(group, service, out, hyp=hyp_of(b, p, est.get("sig"), lo, hi), weight=weight, note=note, stage=stage, view=view,
                  primary=primary, perfdata=perf(beta=b, ci_lo=lo, ci_hi=hi, p=p))
 
 
@@ -718,7 +766,7 @@ def build_checks(res, stage_times=None, figure_errors=None):
                  if r.get("Zero-click share (all)") is not None and r.get("OLS-logit β₁") is not None else None)
     for r in rb["spec"]:
         c.effect("robust-spec", _spec_name(r["Specification"]), {"b": r.get("β₁"), "lo": r.get("ci_lo"),
-                 "hi": r.get("ci_hi"), "p": r.get("p")}, stage="robustness", view="analysis/forest",
+                 "hi": r.get("ci_hi"), "p": r.get("p"), "sig": r.get("sig")}, stage="robustness", view="analysis/forest",
                  weight=_spec_weight(r.get("Role")), label=r.get("Role"), extra=r.get("Specification"))
 
     # ── dataset ─────────────────────────────────────────────────────────────
@@ -773,7 +821,8 @@ def build_checks(res, stage_times=None, figure_errors=None):
 
 
 def _glm(r):
-    return {"b": r.get("GLM β₁"), "lo": r.get("glm_ci_lo"), "hi": r.get("glm_ci_hi"), "p": r.get("GLM p")}
+    return {"b": r.get("GLM β₁"), "lo": r.get("glm_ci_lo"), "hi": r.get("glm_ci_hi"), "p": r.get("GLM p"),
+            "sig": r.get("GLM sig")}
 
 
 def _spec_weight(role):
@@ -831,13 +880,14 @@ def size_quartiles(res):
     for lab in SIZE_LABELS:
         r = est.get(lab)
         glm = {"b": fnum(r.get("GLM β₁")), "lo": fnum(r.get("glm_ci_lo")), "hi": fnum(r.get("glm_ci_hi")),
-               "p": fnum(r.get("GLM p"))} if r else None
-        ols = {"b": fnum(r.get("OLS-logit β₁")), "p": fnum(r.get("OLS p"))} if r else None
+               "p": fnum(r.get("GLM p")), "sig": r.get("GLM sig")} if r else None
+        ols = {"b": fnum(r.get("OLS-logit β₁")), "lo": fnum(r.get("ols_ci_lo")), "hi": fnum(r.get("ols_ci_hi")),
+               "p": fnum(r.get("OLS p")), "sig": r.get("OLS sig")} if r else None
         out.append({
             "label": lab, "short": lab.split(" ")[0], "n_campaigns": int((q == lab).sum()),
             "tested": r is not None,  # the script skips quartiles with < 30 campaign-hours
-            "hyp": hyp_of(glm["b"], glm["p"]) if glm else None, "glm": glm,
-            "ols_hyp": hyp_of(ols["b"], ols["p"]) if ols else None, "ols": ols,
+            "hyp": hyp_of(glm["b"], glm["p"], glm["sig"], glm["lo"], glm["hi"]) if glm else None, "glm": glm,
+            "ols_hyp": hyp_of(ols["b"], ols["p"], ols["sig"], ols["lo"], ols["hi"]) if ols else None, "ols": ols,
             "n_obs": r.get("N obs") if r else None, "median_impr": fnum(r.get("Median impr/hr")) if r else None,
             "zero_click_share": fnum(r.get("Zero-click share")) if r else None,
         })
@@ -864,6 +914,31 @@ MAX_CONCURRENT_RUNS = max(1, _int("CTR_MAX_CONCURRENT_RUNS", 1))
 MAX_UPLOAD_MB = _int("CTR_MAX_UPLOAD_MB", 2048)
 WEB_DPI = _int("CTR_WEB_DPI", 110)          # PNG previews of the publication figures
 SCATTER_SAMPLE = _int("CTR_SCATTER_SAMPLE", 4000)  # raw points shipped to the browser for fig4
+
+# Host names the app answers to. A page on another site can point its own domain at 127.0.0.1 (DNS rebinding)
+# and would then read every run; refusing unknown Host headers closes that. Extend with CTR_ALLOWED_HOSTS
+# (comma-separated; ".example.org" also matches subdomains; "*" turns the check off) behind a reverse proxy.
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+ALLOWED_HOSTS = tuple(h.strip().lower().rstrip(".") for h in os.environ.get("CTR_ALLOWED_HOSTS", "").split(",") if h.strip())
+
+
+def hostname_of(host):
+    """Host header or URL netloc → bare lower-case host name (no port, no IPv6 brackets)."""
+    h = (host or "").strip().lower()
+    if h.startswith("["):
+        return h[1:h.find("]")] if "]" in h else h
+    return h.rsplit(":", 1)[0].rstrip(".") if ":" in h else h.rstrip(".")
+
+
+def host_allowed(hostname):
+    if "*" in ALLOWED_HOSTS:
+        return True
+    if not hostname:
+        return False
+    if hostname in LOCAL_HOSTS or hostname.endswith(".localhost"):
+        return True
+    return any(hostname == a.lstrip(".") or (a.startswith(".") and hostname.endswith(a)) for a in ALLOWED_HOSTS)
+
 
 # accepted upload suffixes — pandas infers compression from the extension
 UPLOAD_SUFFIXES = (".csv", ".txt", ".csv.gz", ".csv.bz2", ".csv.xz", ".csv.zip",
@@ -923,6 +998,23 @@ class Dispatcher:
                     pass
             return True
 
+    def stop(self, run_id, timeout=10):
+        """Cancel a run and wait until its worker is really gone, so its folder can be removed safely."""
+        with self.lock:
+            self.cancel(run_id)
+            p = self.procs.pop(run_id, None)
+        if p is None:
+            return
+        try:
+            p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+        self.wake.set()  # a slot freed up
+
     # ── loop ───────────────────────────────────────────────────────────────
     def _loop(self):
         idle = 0
@@ -973,8 +1065,8 @@ class Dispatcher:
 
     def _finalize(self, rid, rc):
         d = store.run_dir(rid)
-        meta = store.read_meta(rid) or {}
-        if meta.get("status") == "cancelled":
+        meta = store.read_meta(rid)
+        if not meta or meta.get("status") == "cancelled":   # deleted or cancelled meanwhile
             return
         result = store.read_json(d / "result.json")
         if rc == 0 and result:
@@ -1127,10 +1219,13 @@ def _num(*xs):
     return all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in xs)
 
 
-def _sig(b, p):
+def _sig(b, p, sig=None):
+    """`sig` is the script's star column of a robustness table, derived from the exact p (the table's p is rounded)."""
     if not _num(b, p):
         return None
-    return "null" if p >= ALPHA else ("neg" if b < 0 else "pos")
+    sig = sig.strip() if isinstance(sig, str) else ""
+    null = sig == "n.s." if sig.startswith("*") or sig == "n.s." else p >= ALPHA
+    return "null" if null else ("neg" if b < 0 else "pos")
 
 
 def _big(n):
@@ -1181,7 +1276,15 @@ def narrate(res):
     headline, hyp = "Result not computable", None
     if kind and base is not None:
         r = abs(_ctr_change(w["b"], base))
-        if kind == "null":
+        lo_hi = sorted(_ctr_change(w[k], base) for k in ("lo", "hi")) if _num(w.get("lo"), w.get("hi")) else None
+        if kind == "null" and (r >= 10 or (lo_hi and max(abs(v) for v in lo_hi) >= 25)):
+            # not significant is not the same as small: say so when the estimate is large or its range is wide
+            t = ("The main finding: when a campaign serves more impressions in an hour, its CTR does not change in a "
+                 f"statistically reliable way — the estimate is about {r:.0f}% {'lower' if w['b'] < 0 else 'higher'} "
+                 "CTR per doubling of hourly volume, but it is too imprecise to tell apart from no change"
+                 + (f" (plausible range {lo_hi[0]:+.0f}% to {lo_hi[1]:+.0f}%)" if lo_hi else ""))
+            headline, hyp = "No statistically reliable effect of volume on a campaign's CTR — the estimate is imprecise", "H4"
+        elif kind == "null":
             t = ("The main finding: when a campaign serves more impressions in an hour, its CTR does not measurably "
                  f"change — doubling hourly volume moves CTR by only about {r:.0f}%, well within the range of chance")
             headline, hyp = "No sign that more volume lowers a campaign's CTR", "H4"
@@ -1219,7 +1322,7 @@ def narrate(res):
         t = f"A simpler, unweighted model would suggest CTR {'falls' if ok_ == 'neg' else 'rises'} with volume"
         thr = [x for x in res["robustness"].get("threshold", []) if re.fullmatch(r"impr >= \d+", str(x.get("Filter")))]
         last = max(thr, key=lambda x: int(re.search(r"\d+", x["Filter"]).group())) if thr else None
-        if last and _sig(last.get("OLS-logit β₁"), last.get("OLS p")) != ok_:
+        if last and _sig(last.get("OLS-logit β₁"), last.get("OLS p"), last.get("OLS sig")) != ok_:
             t += ", but that signal disappears once hours with very few impressions are left out, so it shouldn't be trusted."
         else:
             t += ", but the more appropriate impression-weighted model doesn't confirm it."
@@ -1228,7 +1331,7 @@ def narrate(res):
     # 5 — robustness across segments (GLM re-estimates on subsets)
     rows = (res["robustness"].get("size", []) + res["robustness"].get("temporal", [])
             + res["robustness"].get("threshold", []))
-    cls = [k for k in (_sig(x.get("GLM β₁"), x.get("GLM p")) for x in rows) if k]
+    cls = [k for k in (_sig(x.get("GLM β₁"), x.get("GLM p"), x.get("GLM sig")) for x in rows) if k]
     if cls and kind:
         n, neg, pos = len(cls), cls.count("neg"), cls.count("pos")
         if kind == "null" and not neg and not pos:
@@ -1372,6 +1475,49 @@ def table_records(df):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# input check
+# ═════════════════════════════════════════════════════════════════════════════
+
+INPUT_SPEC = {"mapping": (2, "banner_id, campaign_id"), "events": (5, "date, hour, banner_id, impressions, clicks")}
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_INT = re.compile(r"-?\d+")
+
+
+def check_inputs(mapping, events):
+    """Fail early, in plain words, on the mistakes the script itself reports badly or not at all: a header row
+    (pandas: 'merge on int64 and str columns'), swapped files or another separator ('no rows left'), and extra
+    columns (silently read as an index). Looks at the first rows only."""
+    for role, path in (("mapping", mapping), ("events", events)):
+        want, cols = INPUT_SPEC[role]
+        other = "events" if role == "mapping" else "mapping"
+        try:
+            head = pd.read_csv(path, header=None, nrows=200, dtype=str, keep_default_na=False)
+        except pd.errors.EmptyDataError:
+            raise RuntimeError(f"The {role} file is empty.") from None
+        except Exception as e:
+            raise RuntimeError(f"The {role} file could not be read as CSV: {e}") from None
+        n = head.shape[1]
+        if n != want:
+            first = ",".join(head.iloc[0].astype(str))
+            hint = (f" It looks like the {other} file — were the two files swapped?" if n == INPUT_SPEC[other][0]
+                    else " It seems to use another separator than a comma." if n == 1 and re.search(r"[;\t|]", first)
+                    else "")
+            raise RuntimeError(f"The {role} file has {n} column(s), expected {want} ({cols}), without a header row.{hint}")
+        row0 = [str(v).strip() for v in head.iloc[0]]
+        rest = head.iloc[1:]
+        if role == "events":
+            if not _DATE.fullmatch(row0[0]):
+                header = not any(_INT.fullmatch(v) for v in row0[1:])
+                raise RuntimeError("The events file starts with a header row — remove it; the script expects data from "
+                                   "the first line." if header else
+                                   f"The events file's first column must be a date as YYYY-MM-DD, found {row0[0]!r}.")
+        elif (not _INT.fullmatch(row0[0]) and len(rest)
+              and rest[0].str.strip().map(lambda v: bool(_INT.fullmatch(v))).all()):
+            raise RuntimeError("The mapping file starts with a header row — remove it; the script expects data from "
+                               "the first line.")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # structured run
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -1404,6 +1550,7 @@ def run_structured(ca, run_dir, mapping, events, min_impr, dpi):
     ca.save, ca._caption = save, caption
 
     with pg.stage("load"):
+        check_inputs(mapping, events)
         df, df_pre, log = ca.load_and_clean(str(mapping), str(events))
         print(f"  {log['n_final']:,} records | {log['n_campaigns']:,} campaigns | {log['date_range']}")
         if log["n_final"] == 0:
@@ -1753,7 +1900,7 @@ REQUIRED_API = (
 
 def script_info():
     p = config.SCRIPT_PATH
-    if not p.exists():
+    if not p.is_file():     # also a directory: Docker creates one when the bind-mounted script is missing
         return {"path": str(p), "present": False}
     src = p.read_bytes()
     text = src.decode("utf-8", errors="replace")
@@ -1943,8 +2090,11 @@ def read_meta(run_id):
 
 
 def update_meta(run_id, **fields):
+    """Merge fields into meta.json. A run without one (deleted meanwhile) stays without: returns None."""
     p = run_dir(run_id) / "meta.json"
-    meta = read_json(p, {})
+    meta = read_json(p)
+    if not meta:
+        return None
     meta.update(fields)
     write_json(p, meta)
     return meta
@@ -1957,14 +2107,17 @@ def list_runs():
     for d in config.RUNS_DIR.iterdir():
         if d.is_dir() and RUN_ID_RE.match(d.name):
             m = read_json(d / "meta.json")
-            if m:
+            if m and m.get("id") == d.name:
                 out.append(m)
     out.sort(key=lambda m: m.get("created", ""), reverse=True)
     return out
 
 
 def delete_run(run_id):
-    shutil.rmtree(run_dir(run_id), ignore_errors=True)
+    d = run_dir(run_id)
+    shutil.rmtree(d, ignore_errors=True)
+    if d.exists():          # something was written while the tree was being removed — once more, and report failure
+        shutil.rmtree(d)
 
 
 def tail(path, max_bytes=64_000):
@@ -1989,6 +2142,8 @@ OS afterwards, and a run can be cancelled by killing its process group.
 """
 import os
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -2000,7 +2155,18 @@ from .script_info import REQUIRED_API  # noqa: E402
 from .store import read_json, write_json  # noqa: E402
 
 
+def _exit_with_parent(ppid):
+    """The dispatcher that started this run lives in the server process. If that process is gone the run is
+    already reported as interrupted, so stop instead of running on unseen next to the server's next run."""
+    while True:
+        time.sleep(2)
+        if os.getppid() != ppid:
+            print("server process is gone — stopping this run", file=sys.stderr, flush=True)
+            os._exit(3)
+
+
 def main():
+    threading.Thread(target=_exit_with_parent, args=(os.getppid(),), name="parent-watch", daemon=True).start()
     run_dir = Path(sys.argv[1])
     meta = read_json(run_dir / "meta.json")
     p, inp = meta["params"], meta["inputs"]
@@ -2065,6 +2231,7 @@ services:
     environment:
       CTR_MAX_CONCURRENT_RUNS: "1"   # parallel analysis runs (each is CPU + RAM heavy)
       CTR_MAX_UPLOAD_MB: "2048"
+      # CTR_ALLOWED_HOSTS: "ctr.example.org"   # extra host names to answer to (behind a proxy); localhost always works
     volumes:
       - ctr-data:/data                                  # runs: inputs, outputs, logs
       - ./ctr_analysis.py:/app/ctr_analysis.py:ro       # drop in a new script version → next run uses it
@@ -4461,7 +4628,7 @@ export function ForestChart({ groups, hypOf }) {
                   ? <rect x={sx(r.b) - 4.5} y={y - 4.5} width={9} height={9} rx={1.5} style={{ fill: col, stroke: "var(--surface)", strokeWidth: 1.5 }} />
                   : <circle cx={sx(r.b)} cy={y} r={4.5} style={{ fill: r.est === "OLS" ? "var(--surface)" : col, stroke: col, strokeWidth: 2 }} />)}
                 <text x={width - 4} y={y + 4} textAnchor="end" style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, fill: "var(--ink-2)" }}>
-                  {signed(r.b, 3)} {stars(r.p)}
+                  {signed(r.b, 3)} {r.sig || stars(r.p)}
                 </text>
               </g>
             );
@@ -4473,7 +4640,7 @@ export function ForestChart({ groups, hypOf }) {
           <div className="t">{rows[hov].full || rows[hov].label}</div>
           <TipRow label={`${rows[hov].est} β₁`} value={signed(rows[hov].b)} />
           <TipRow label="95% CI" value={`${signed(rows[hov].lo)} … ${signed(rows[hov].hi)}`} />
-          <TipRow label="p" value={`${pval(rows[hov].p)} ${stars(rows[hov].p)}`} />
+          <TipRow label="p" value={`${pval(rows[hov].p)} ${rows[hov].sig || stars(rows[hov].p)}`} />
           <TipRow label="supports" value={hypOf?.(rows[hov]) || "—"} />
         </div>
       )}
@@ -5036,7 +5203,7 @@ export default function QuartileCards({ quartiles, selected, onSelect, collapsib
             {q.tested ? (
               <>
                 <Hyp h={q.hyp} />
-                <div className="mono qcard-num">β₁ {signed(q.glm.b, 3)} · p {pval(q.glm.p)} {stars(q.glm.p)}</div>
+                <div className="mono qcard-num">β₁ {signed(q.glm.b, 3)} · p {pval(q.glm.p)} {q.glm.sig || stars(q.glm.p)}</div>
                 <div className="qcard-sub">median {compact(q.median_impr)} impr/h · {int(q.n_obs)} hours</div>
                 <div className="qcard-sub">naive OLS: <Hyp h={q.ols_hyp} sm /></div>
               </>
@@ -5114,6 +5281,9 @@ function problems(role, info) {
     out.push(`expected ${want} columns, found ${info.cols}${info.cols === SPEC[other].cols ? ` — this looks like the ${other} file` : ""}`);
   } else if (role === "events" && !/^\d{4}-\d{2}-\d{2}$/.test(info.lines[0].split(",")[0].trim())) {
     out.push("first row doesn't start with a YYYY-MM-DD date — the script expects no header row");
+  } else if (role === "mapping" && info.lines.length > 1 && !/^-?\d+$/.test(info.lines[0].split(",")[0].trim())
+             && info.lines.slice(1).every((l) => /^-?\d+$/.test(l.split(",")[0].trim()))) {
+    out.push("first row looks like a header — the script expects no header row");
   }
   return out;
 }
@@ -5796,18 +5966,25 @@ function Threshold({ res }) {
 function Forest({ res }) {
   const rb = res.robustness;
   const both = (r, name) => [
-    { label: `${name} · GLM`, est: "GLM", b: r["GLM β₁"], lo: r.glm_ci_lo, hi: r.glm_ci_hi, p: r["GLM p"] },
-    { label: `${name} · OLS`, est: "OLS", b: r["OLS-logit β₁"], lo: r.ols_ci_lo, hi: r.ols_ci_hi, p: r["OLS p"] },
+    { label: `${name} · GLM`, est: "GLM", b: r["GLM β₁"], lo: r.glm_ci_lo, hi: r.glm_ci_hi, p: r["GLM p"], sig: r["GLM sig"] },
+    { label: `${name} · OLS`, est: "OLS", b: r["OLS-logit β₁"], lo: r.ols_ci_lo, hi: r.ols_ci_hi, p: r["OLS p"], sig: r["OLS sig"] },
   ];
   const groups = [
     { title: "Specification (§4.6b)", rows: rb.spec.map((r) => ({
       label: r.Role, full: r.Specification, est: r.Specification.startsWith("WLS") ? "WLS" : r.Specification.includes("GLM") ? "GLM" : "OLS",
-      b: r["β₁"], lo: r.ci_lo, hi: r.ci_hi, p: r.p })) },
+      b: r["β₁"], lo: r.ci_lo, hi: r.ci_hi, p: r.p, sig: r.sig })) },
     { title: "Campaign size quartiles (§4.6a)", caveat: true, rows: rb.size.flatMap((r) => both(r, r.Quartile)) },
     { title: "Temporal halves (§4.6c)", rows: rb.temporal.flatMap((r) => both(r, r.Period)) },
     { title: "Min-impression threshold (§4.6d)", rows: rb.threshold.flatMap((r) => both(r, r.Filter)) },
   ];
-  const hypOf = (r) => (r.b === null || r.p === null ? null : r.p >= 0.05 ? "H4" : r.b > 0 ? "H3" : "H1");
+  // the tables round β and p to four decimals; their star column comes from the exact p, so it decides
+  const hypOf = (r) => {
+    if (r.b === null || r.p === null) return null;
+    const known = r.sig === "n.s." || /^\*/.test(r.sig || "");
+    if (known ? r.sig === "n.s." : r.p >= 0.05) return "H4";
+    const b = r.b === 0 && r.lo !== null && r.hi !== null ? r.lo + r.hi : r.b;
+    return b > 0 ? "H3" : "H1";
+  };
   return (
     <>
       <Panel title="Every β₁ on ln(V) in the robustness battery" sub="point = estimate, line = 95% CI, colour = hypothesis it supports">
@@ -6286,31 +6463,51 @@ function RunDetail({ id }) {
   const runRes = useAsync(() => (run?.status === "ok" ? api.result(run.id) : null), [run?.id, run?.status]);
 
   const off = useRef(0);
-  const inflight = useRef(false);
-  const load = () => api.run(id).then(setRun, setErr);
+  const inflight = useRef(null);   // id of the run whose log request is under way
+  const again = useRef(false);     // another pull was asked for (or the log goes on) while one was under way
+  const idRef = useRef(id);
+  idRef.current = id;
+  // every response is checked against the run now on screen: a late answer for the previous run is dropped
+  const load = () => {
+    const want = id;
+    return api.run(want).then((r) => { if (idRef.current === want) { setRun(r); setErr(null); } },
+      (e) => { if (idRef.current === want) setErr(e); });
+  };
+  const pullRef = useRef(null);
   const pull = () => {
-    if (inflight.current) return;
-    inflight.current = true;
-    const at = off.current;
-    api.log(id, at).then((r) => {
-      if (off.current !== at) return;          // run switched meanwhile
+    if (inflight.current === id) { again.current = true; return; }
+    inflight.current = id;
+    again.current = false;
+    const want = id, at = off.current;
+    api.log(want, at).then((r) => {
+      if (idRef.current !== want) return;
       off.current = r.offset;
       if (r.text) setLog((l) => ({ text: (l.text + r.text).slice(-400_000), offset: r.offset }));
-    }, () => {}).finally(() => { inflight.current = false; });
+      if (r.more) again.current = true;        // long log: keep going until its end
+    }, () => {}).finally(() => {
+      if (inflight.current !== want) return;   // a newer run's pull owns the slot
+      inflight.current = null;
+      if (again.current && idRef.current === want) pullRef.current();
+    });
   };
-  useEffect(() => { setRun(null); setLog({ text: "", offset: 0 }); off.current = 0; load(); }, [id]); // eslint-disable-line
+  pullRef.current = pull;
+  useEffect(() => { setRun(null); setErr(null); setLog({ text: "", offset: 0 }); off.current = 0; load(); }, [id]); // eslint-disable-line
   useEffect(() => { if (run) pull(); }, [run?.id, run?.status]); // eslint-disable-line
   useInterval(() => { load(); pull(); }, 1500, !!activeNow);
   useEffect(() => { if (stick.current && box.current) box.current.scrollTop = box.current.scrollHeight; }, [log.text]);
   useEffect(() => { refresh(); }, [run?.status]); // eslint-disable-line
 
-  if (err) return <div className="alert err">{err.message} — <a href={href("runs")}>back to runs</a></div>;
-  if (!run) return <Empty title="Loading…" />;
+  if (!run) {
+    return err
+      ? <div className="alert err">{err.message} — <button type="button" className="btn sm" onClick={load}>Retry</button> <a href={href("runs")}>back to runs</a></div>
+      : <Empty title="Loading…" />;
+  }
   const pr = run.progress;
   const known = (runs || []).some((r) => r.id === id);
   return (
     <>
       <div className="filters"><a className="btn sm" href={href("runs")}>← All runs</a></div>
+      {err && <div className="alert err">Could not refresh this run ({err.message}) — showing the last known state{activeNow ? ", retrying…" : "."}</div>}
       {run.status === "ok" && <PlainSummary runId={run.id} runLabel={run.label} collapsible onFull={() => { select(run.id); go("summary"); }} />}
       {runRes.data?.checks && <div className="tally-row"><EvidenceTally checks={runRes.data.checks} showPrimary runLabel={run.label} collapsible /></div>}
       {runRes.data?.size_quartiles?.length > 0 && (

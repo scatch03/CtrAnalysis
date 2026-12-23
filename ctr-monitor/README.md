@@ -104,6 +104,7 @@ bar; a run's own detail page shows that run's tally instead.
 |---|---|---|
 | `CTR_MAX_CONCURRENT_RUNS` | `1` | runs executed in parallel |
 | `CTR_MAX_UPLOAD_MB` | `2048` | request size limit |
+| `CTR_ALLOWED_HOSTS` | *(empty)* | extra host names the app answers to, comma-separated (`localhost`, `127.0.0.1`, `::1` always work) |
 | `CTR_WEB_DPI` | `110` | DPI of the PNG previews (PDFs use the run's `--dpi`) |
 | `CTR_SCATTER_SAMPLE` | `4000` | raw points sent to the browser for the marginal-effect scatter |
 
@@ -127,6 +128,11 @@ the run page shows each stage's peak memory.
 
 The app has no authentication. Compose publishes it on **127.0.0.1 only** because uploads are client traffic data.
 To share it with a team, put it behind an authenticating reverse proxy before changing the port binding.
+
+With no login, the app must not answer other websites either. It refuses requests whose `Host` header is not
+`localhost`, `127.0.0.1`, `::1` or listed in `CTR_ALLOWED_HOSTS` (so a DNS-rebinding page cannot read runs), and
+it rejects uploads, cancels and deletes that a browser sends from another origin. Behind a proxy, add the public
+host name to `CTR_ALLOWED_HOSTS`.
 
 ## Development
 

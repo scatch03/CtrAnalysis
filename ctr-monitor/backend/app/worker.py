@@ -6,6 +6,8 @@ OS afterwards, and a run can be cancelled by killing its process group.
 """
 import os
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -17,7 +19,18 @@ from .script_info import REQUIRED_API  # noqa: E402
 from .store import read_json, write_json  # noqa: E402
 
 
+def _exit_with_parent(ppid):
+    """The dispatcher that started this run lives in the server process. If that process is gone the run is
+    already reported as interrupted, so stop instead of running on unseen next to the server's next run."""
+    while True:
+        time.sleep(2)
+        if os.getppid() != ppid:
+            print("server process is gone — stopping this run", file=sys.stderr, flush=True)
+            os._exit(3)
+
+
 def main():
+    threading.Thread(target=_exit_with_parent, args=(os.getppid(),), name="parent-watch", daemon=True).start()
     run_dir = Path(sys.argv[1])
     meta = read_json(run_dir / "meta.json")
     p, inp = meta["params"], meta["inputs"]
